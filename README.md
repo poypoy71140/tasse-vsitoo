@@ -1,4 +1,4 @@
-# Ma tasse (app iPhone pour tasses VSITOO S3 Pro)
+# Ma tasse (app iPhone pour tasses VSITOO S3 Pro et S6 Plus)
 
 Application SwiftUI qui commande une tasse VSITOO en Bluetooth :
 température en direct, batterie, lancer/arrêter, température cible (30 à 65 °C),
