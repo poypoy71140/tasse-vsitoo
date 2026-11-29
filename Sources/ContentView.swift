@@ -1,0 +1,294 @@
+import SwiftUI
+
+struct ContentView: View {
+    @EnvironmentObject var cup: CupManager
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if cup.connected {
+                    MainView()
+                } else {
+                    ConnectView()
+                }
+            }
+            .navigationTitle("Ma tasse")
+        }
+    }
+}
+
+// MARK: - Écran de connexion
+struct ConnectView: View {
+    @EnvironmentObject var cup: CupManager
+
+    var body: some View {
+        List {
+            Section {
+                if !cup.bluetoothReady {
+                    Text("Active le Bluetooth de l'iPhone et autorise l'app à l'utiliser.")
+                }
+                Button(cup.scanning ? "Recherche en cours…" : "Rechercher ma tasse") {
+                    cup.startScan()
+                }
+                .disabled(!cup.bluetoothReady || cup.scanning)
+
+                if cup.connecting {
+                    HStack {
+                        ProgressView()
+                        Text("Connexion…")
+                    }
+                }
+            } footer: {
+                Text("Allume la tasse (appui long sur son bouton), pose-la près de l'iPhone et ferme l'app VSITOO.")
+            }
+
+            if !cup.found.isEmpty {
+                Section("Tasses trouvées") {
+                    ForEach(cup.found) { item in
+                        Button {
+                            cup.connect(to: item)
+                        } label: {
+                            HStack {
+                                Text(item.name)
+                                Spacer()
+                                Text("\(item.rssi) dBm")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !cup.statusMessage.isEmpty {
+                Section {
+                    Text(cup.statusMessage)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Écran principal
+struct MainView: View {
+    @EnvironmentObject var cup: CupManager
+    @EnvironmentObject var presets: PresetStore
+    @AppStorage("useFahrenheit") private var useFahrenheit = false
+
+    @State private var wanted: Double = 45
+    @State private var dragging = false
+    @State private var showSettings = false
+    @State private var showPresetEditor = false
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                headerCard
+                targetCard
+                presetCards
+            }
+            .padding()
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showSettings = true
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+            }
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsView()
+                .environmentObject(cup)
+        }
+        .sheet(isPresented: $showPresetEditor) {
+            PresetEditor()
+                .environmentObject(presets)
+        }
+        .onAppear {
+            wanted = Double(cup.targetTemp)
+        }
+        .onChange(of: cup.targetTemp) { _, newValue in
+            if !dragging {
+                wanted = Double(newValue)
+            }
+        }
+    }
+
+    // MARK: Affichage de la température (°C ou °F, réglage propre à l'app)
+    private func format(_ celsius: Int?) -> String {
+        guard let celsius else { return "—" }
+        if useFahrenheit {
+            let f = Int((Double(celsius) * 9.0 / 5.0 + 32.0).rounded())
+            return "\(f) °F"
+        }
+        return "\(celsius) °C"
+    }
+
+    private var batterySymbol: String {
+        guard let level = cup.battery else { return "battery.0" }
+        if level >= 75 { return "battery.100" }
+        if level >= 50 { return "battery.75" }
+        if level >= 25 { return "battery.50" }
+        return "battery.25"
+    }
+
+    // MARK: Cartes
+    private var headerCard: some View {
+        VStack(spacing: 10) {
+            Text(format(cup.currentTemp))
+                .font(.system(size: 64, weight: .semibold, design: .rounded))
+            Text(cup.heating ? "Chauffe vers \(format(cup.targetTemp))" : "Éteinte")
+                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Image(systemName: batterySymbol)
+                Text(cup.battery.map { "\($0) %" } ?? "—")
+            }
+            .foregroundStyle(.secondary)
+
+            Button {
+                if cup.heating {
+                    cup.stop()
+                } else {
+                    cup.start(Int(wanted))
+                }
+            } label: {
+                Label(cup.heating ? "Arrêter" : "Lancer",
+                      systemImage: cup.heating ? "stop.fill" : "play.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+        }
+        .padding()
+        .frame(maxWidth: .infinity)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var targetCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Température cible")
+                Spacer()
+                Text(format(Int(wanted)))
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: $wanted, in: 30...65, step: 5, onEditingChanged: { editing in
+                dragging = editing
+                if !editing && cup.heating {
+                    cup.setTarget(Int(wanted))
+                }
+            })
+        }
+        .padding()
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var presetCards: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Préréglages")
+                    .font(.headline)
+                Spacer()
+                Button("Modifier") {
+                    showPresetEditor = true
+                }
+            }
+            ForEach(presets.items) { preset in
+                Button {
+                    wanted = Double(preset.temp)
+                    cup.start(preset.temp)
+                } label: {
+                    HStack {
+                        Image(systemName: preset.symbol)
+                            .frame(width: 28)
+                        VStack(alignment: .leading) {
+                            Text(preset.name)
+                            Text(format(preset.temp))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding()
+                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+// MARK: - Réglages de la tasse
+struct SettingsView: View {
+    @EnvironmentObject var cup: CupManager
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("useFahrenheit") private var useFahrenheit = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Extinction automatique") {
+                    Picker("Auto Sleep", selection: Binding(
+                        get: { cup.autoSleepHours ?? 4 },
+                        set: { cup.setAutoSleep($0) }
+                    )) {
+                        Text("2 heures").tag(2)
+                        Text("4 heures").tag(4)
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Section("Affichage") {
+                    Toggle("Afficher en °F", isOn: $useFahrenheit)
+                }
+
+                Section("Tasse") {
+                    LabeledContent("Nom", value: cup.cupName)
+                    LabeledContent("Firmware", value: cup.firmware ?? "—")
+                    LabeledContent("Hardware", value: cup.hardware ?? "—")
+                }
+
+                Section {
+                    Button("Se déconnecter et oublier cette tasse", role: .destructive) {
+                        cup.disconnect(forget: true)
+                        dismiss()
+                    }
+                }
+            }
+            .navigationTitle("Réglages")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("OK") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Édition des préréglages
+struct PresetEditor: View {
+    @EnvironmentObject var presets: PresetStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                ForEach($presets.items) { $preset in
+                    Section("Préréglage \(preset.id)") {
+                        TextField("Nom", text: $preset.name)
+                        Stepper("Température : \(preset.temp) °C",
+                                value: $preset.temp, in: 30...65, step: 5)
+                    }
+                }
+            }
+            .navigationTitle("Préréglages")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("OK") { dismiss() }
+                }
+            }
+        }
+    }
+}
