@@ -5,7 +5,7 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
-            if cup.connected {
+            if cup.connected && !cup.refreshing {
                 MainView()
             } else {
                 HomeView()
@@ -70,7 +70,20 @@ struct HomeView: View {
                 }
             }
 
-            if cup.connecting {
+            if cup.refreshing {
+                Section {
+                    HStack {
+                        ProgressView()
+                        Text("Mise à jour des batteries…")
+                        Spacer()
+                        Button("Annuler") {
+                            cup.cancelRefresh()
+                        }
+                    }
+                }
+            }
+
+            if cup.connecting && !cup.refreshing {
                 Section {
                     HStack {
                         ProgressView()
@@ -102,6 +115,19 @@ struct HomeView: View {
             }
         }
         .navigationTitle("Mes tasses")
+        .refreshable {
+            cup.refreshBatteries()
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    cup.refreshBatteries()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .disabled(cup.refreshing || cup.connecting || !cup.bluetoothReady || cup.savedCups.isEmpty)
+            }
+        }
         .sheet(isPresented: $showAdd) {
             AddCupView()
                 .environmentObject(cup)
@@ -125,9 +151,9 @@ struct HomeView: View {
 
     private func row(_ saved: SavedCup) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: "cup.and.saucer.fill")
-                .frame(width: 28)
-            VStack(alignment: .leading, spacing: 2) {
+            MugView(color: saved.cupColor)
+                .frame(width: 48, height: 48)
+            VStack(alignment: .leading, spacing: 3) {
                 Text(saved.name)
                 let details = [saved.model, saved.deviceName]
                     .compactMap { $0 }
@@ -138,9 +164,24 @@ struct HomeView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                if let level = saved.battery {
+                    HStack(spacing: 4) {
+                        Image(systemName: batterySymbolName(level))
+                        Text("\(level) %")
+                        if let date = saved.batteryDate {
+                            Text("· " + date.formatted(.relative(presentation: .named)))
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                } else {
+                    Text("Batterie inconnue")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer()
-            if cup.connecting && cup.currentID == saved.id {
+            if cup.currentID == saved.id && (cup.connecting || cup.refreshing) {
                 ProgressView()
             } else {
                 Image(systemName: "chevron.right")
@@ -175,7 +216,9 @@ struct AddCupView: View {
                                 cup.connect(to: item)
                                 dismiss()
                             } label: {
-                                HStack {
+                                HStack(spacing: 12) {
+                                    MugView(color: CupColor.guess(from: item.name))
+                                        .frame(width: 40, height: 40)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.name)
                                         if cup.savedCups.contains(where: { $0.id == item.id }) {
@@ -312,16 +355,14 @@ struct MainView: View {
     }
 
     private var batterySymbol: String {
-        guard let level = cup.battery else { return "battery.0" }
-        if level >= 75 { return "battery.100" }
-        if level >= 50 { return "battery.75" }
-        if level >= 25 { return "battery.50" }
-        return "battery.25"
+        batterySymbolName(cup.battery)
     }
 
     // MARK: Cartes
     private var headerCard: some View {
         VStack(spacing: 10) {
+            MugView(color: cup.cupColor)
+                .frame(height: 80)
             Text(format(cup.currentTemp))
                 .font(.system(size: 64, weight: .semibold, design: .rounded))
             Text(cup.heating ? "Chauffe vers \(format(cup.targetTemp))" : "Éteinte")
@@ -488,11 +529,11 @@ struct SettingsView: View {
                     }
                 }
 
-                if cup.model?.detectsEmpty == true {
+                if cup.model?.supportsEmptyProtection == true {
                     Section {
                         Toggle("Arrêt automatique si la tasse est vide", isOn: $autoStopEmpty)
                     } footer: {
-                        Text("Quand la tasse signale qu'elle est vide, l'app arrête la chauffe au bout de 3 secondes.")
+                        Text("S6 Plus : l'app arrête la chauffe 3 secondes après l'alerte « tasse vide » de la tasse. S3 Pro : la tasse n'a pas d'alerte, l'app arrête la chauffe si la température monte de 5 °C en 12 secondes, ce qui n'arrive qu'à vide. Cette protection ne marche que quand l'app est ouverte et connectée.")
                     }
                 }
 
@@ -505,6 +546,14 @@ struct SettingsView: View {
                         .onSubmit {
                             cup.renameCurrent(draftName)
                         }
+                    Picker("Couleur de la tasse", selection: Binding(
+                        get: { cup.cupColor },
+                        set: { cup.setColor($0) }
+                    )) {
+                        ForEach(CupColor.allCases) { tint in
+                            Text(tint.label).tag(tint)
+                        }
+                    }
                     LabeledContent("Modèle", value: cup.model?.rawValue ?? "—")
                     LabeledContent("Firmware", value: cup.firmware ?? "—")
                     LabeledContent("Hardware", value: cup.hardware ?? "—")

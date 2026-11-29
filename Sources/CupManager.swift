@@ -26,10 +26,11 @@ enum CupModel: String, Codable {
         }
     }
 
-    /// Délai entre deux demandes d'état (l'app d'origine interroge la S3 Pro toutes les 5 s).
+    /// Délai entre deux demandes d'état (l'app d'origine interroge la S3 Pro toutes les 5 s ;
+    /// ici 2 s pour repérer plus vite une chauffe à vide).
     var pollInterval: TimeInterval {
         switch self {
-        case .s3Pro: return 5
+        case .s3Pro: return 2
         case .s6Plus: return 1
         }
     }
@@ -37,7 +38,8 @@ enum CupModel: String, Codable {
     var supportsAutoSleep: Bool { self == .s3Pro }
     var supportsMusic: Bool { self == .s6Plus }
     var supportsNightLight: Bool { self == .s6Plus }
-    var detectsEmpty: Bool { self == .s6Plus }
+    /// S6 Plus : alerte de la tasse. S3 Pro : estimation par la vitesse de montée de la température.
+    var supportsEmptyProtection: Bool { true }
 
     /// Températures cibles possibles, en °C.
     /// S3 Pro : 30 à 65 °C par pas de 5.
@@ -59,6 +61,13 @@ struct SavedCup: Identifiable, Codable, Equatable {
     var name: String       // nom choisi par l'utilisateur
     var deviceName: String // nom Bluetooth d'origine, ex. Hi-S3_PRO-… ou S6-PLUS-…
     var model: String? = nil // modèle détecté à la connexion
+    var color: String? = nil // couleur choisie (CupColor), sinon déduite du nom
+    var battery: Int? = nil  // dernier niveau de batterie connu, en %
+    var batteryDate: Date? = nil // moment de ce relevé
+
+    var cupColor: CupColor {
+        CupColor(rawValue: color ?? "") ?? CupColor.guess(from: deviceName)
+    }
 }
 
 /// Gère la connexion Bluetooth avec les tasses VSITOO.
@@ -98,12 +107,23 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         savedCups.first(where: { $0.id == currentID })?.name ?? "Tasse"
     }
 
+    var cupColor: CupColor {
+        savedCups.first(where: { $0.id == currentID })?.cupColor ?? .noir
+    }
+
+    func setColor(_ newColor: CupColor) {
+        if let index = savedCups.firstIndex(where: { $0.id == currentID }) {
+            savedCups[index].color = newColor.rawValue
+        }
+    }
+
     // MARK: - État affiché
     @Published var bluetoothReady = false
     @Published var scanning = false
     @Published var connecting = false
     @Published var connected = false
     @Published var found: [Found] = []
+    @Published var refreshing = false
     @Published var statusMessage = ""
 
     @Published var model: CupModel? = nil
@@ -156,6 +176,11 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     private var emptySince: Date?
     private var autoStopSent = false
     private var nightSynced = false
+    private var s3History: [(date: Date, temp: Double)] = []
+    private var didAutoRefresh = false
+    private var refreshQueue: [UUID] = []
+    private var refreshTimeout: DispatchWorkItem?
+    private var refreshStepDone = false
     private var lastNightSend = Date.distantPast
 
     override init() {
@@ -255,6 +280,7 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     /// Connexion à une tasse déjà enregistrée.
     func connect(saved: SavedCup) {
         guard central.state == .poweredOn else { return }
+        cancelRefresh()
         stopScan()
         if peripheral != nil { disconnect() }
         guard let p = central.retrievePeripherals(withIdentifiers: [saved.id]).first else {
@@ -268,6 +294,7 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
     /// Connexion à une tasse trouvée par la recherche (elle sera enregistrée).
     func connect(to item: Found) {
+        cancelRefresh()
         stopScan()
         if peripheral != nil { disconnect() }
         pendingDeviceName = item.name
@@ -310,6 +337,7 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         musicMode = nil
         nightLightOn = false
         nightSynced = false
+        s3History.removeAll()
         firmware = nil
         hardware = nil
         emptySince = nil
@@ -322,6 +350,8 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         guard let model = model else { return }
         let option = targetOptions[nearestIndex(to: temperature)]
         targetTemp = option
+        emptyAlert = false
+        s3History.removeAll()
         switch model {
         case .s3Pro:
             sendSequence([[0x02, UInt8(Int(option.rounded()))]])
@@ -485,8 +515,14 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         bluetoothReady = (central.state == .poweredOn)
         if central.state != .poweredOn {
             peripheral = nil
+            cancelRefresh()
             resetState()
             statusMessage = "Le Bluetooth de l'iPhone est désactivé ou non autorisé."
+        } else if !didAutoRefresh && !savedCups.isEmpty {
+            didAutoRefresh = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.refreshBatteries()
+            }
         }
     }
 
@@ -607,6 +643,8 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             battery = Int(b[4])
             if b[5] > 0 { targetTemp = Double(b[5]) }
             autoSleepHours = Int(b[8])
+            checkS3DryHeating()
+            recordBattery()
         case 0x04 where b.count >= 8:
             firmware = "\(b[2]).\(b[3]).\(b[4])"
             hardware = "\(b[5]).\(b[6]).\(b[7])"
@@ -636,12 +674,103 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
                 }
             }
             handleEmpty(state == 5 || state == 9)
+            recordBattery()
         case 0x02 where b.count >= 8:
             firmware = "\(b[2]).\(b[3]).\(b[4])"
             hardware = "\(b[5]).\(b[6]).\(b[7])"
         default:
             break // accusés de réception (06 01, 04 01, 09 01, 07 01) : rien à faire
         }
+    }
+
+    /// S3 Pro : pas d'alerte « tasse vide » dans la tasse, donc estimation par la température.
+    /// Avec de l'eau la température monte d'environ 2 °C par minute ; à vide elle grimpe
+    /// de plus de 0,5 °C par seconde. Une hausse de 5 °C en 12 s déclenche l'arrêt.
+    private func checkS3DryHeating() {
+        guard heating, let temp = currentTemp else {
+            s3History.removeAll()
+            return
+        }
+        let now = Date()
+        s3History.append((date: now, temp: temp))
+        s3History.removeAll { now.timeIntervalSince($0.date) > 12 }
+        guard autoStopWhenEmpty,
+              let lowest = s3History.map({ $0.temp }).min() else { return }
+        if temp - lowest >= 5 {
+            s3History.removeAll()
+            emptyAlert = true
+            statusMessage = "Montée de température anormale : la tasse est probablement vide. Chauffe arrêtée automatiquement."
+            stop()
+        }
+    }
+
+    // MARK: - Niveau de batterie de chaque tasse
+    /// Mémorise le niveau de batterie de la tasse connectée (au plus une fois par minute si inchangé).
+    private func recordBattery() {
+        guard let level = battery,
+              let index = savedCups.firstIndex(where: { $0.id == currentID }) else { return }
+        let old = savedCups[index]
+        if old.battery != level || Date().timeIntervalSince(old.batteryDate ?? .distantPast) > 60 {
+            savedCups[index].battery = level
+            savedCups[index].batteryDate = Date()
+        }
+        // Pendant l'actualisation : un relevé suffit, on passe à la tasse suivante.
+        if refreshing && !refreshStepDone {
+            refreshStepDone = true
+            refreshTimeout?.cancel()
+            disconnect()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.nextRefresh()
+            }
+        }
+    }
+
+    /// Se connecte une à une aux tasses enregistrées pour relever leur batterie.
+    func refreshBatteries() {
+        guard bluetoothReady, !refreshing, !connected, !connecting, !savedCups.isEmpty else { return }
+        stopScan()
+        refreshQueue = savedCups.map { $0.id }
+        refreshing = true
+        statusMessage = ""
+        nextRefresh()
+    }
+
+    func cancelRefresh() {
+        guard refreshing else { return }
+        refreshing = false
+        refreshQueue = []
+        refreshTimeout?.cancel()
+        if peripheral != nil {
+            disconnect()
+        }
+    }
+
+    private func nextRefresh() {
+        refreshTimeout?.cancel()
+        guard refreshing else { return }
+        guard !refreshQueue.isEmpty else {
+            refreshing = false
+            return
+        }
+        let id = refreshQueue.removeFirst()
+        guard let p = central.retrievePeripherals(withIdentifiers: [id]).first else {
+            nextRefresh()
+            return
+        }
+        refreshStepDone = false
+        pendingDeviceName = nil
+        currentID = id
+        open(p)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.refreshing, !self.refreshStepDone else { return }
+            self.refreshStepDone = true
+            self.disconnect()   // tasse éteinte ou hors de portée : on passe à la suivante
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.nextRefresh()
+            }
+        }
+        refreshTimeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: work)
     }
 
     /// Alerte « tasse vide » et arrêt automatique de sécurité (S6 Plus, états 5 et 9).
