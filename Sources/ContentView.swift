@@ -5,55 +5,79 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if cup.connected {
-                    MainView()
-                } else {
-                    ConnectView()
-                }
+            if cup.connected {
+                MainView()
+            } else {
+                HomeView()
             }
-            .navigationTitle("Ma tasse")
         }
     }
 }
 
-// MARK: - Écran de connexion
-struct ConnectView: View {
+// MARK: - Accueil : liste des tasses
+struct HomeView: View {
     @EnvironmentObject var cup: CupManager
+    @State private var showAdd = false
+    @State private var showRename = false
+    @State private var renameTarget: UUID?
+    @State private var newName = ""
 
     var body: some View {
         List {
-            Section {
-                if !cup.bluetoothReady {
+            if !cup.bluetoothReady {
+                Section {
                     Text("Active le Bluetooth de l'iPhone et autorise l'app à l'utiliser.")
                 }
-                Button(cup.scanning ? "Recherche en cours…" : "Rechercher ma tasse") {
-                    cup.startScan()
-                }
-                .disabled(!cup.bluetoothReady || cup.scanning)
-
-                if cup.connecting {
-                    HStack {
-                        ProgressView()
-                        Text("Connexion…")
-                    }
-                }
-            } footer: {
-                Text("Allume la tasse (appui long sur son bouton), pose-la près de l'iPhone et ferme l'app VSITOO.")
             }
 
-            if !cup.found.isEmpty {
-                Section("Tasses trouvées") {
-                    ForEach(cup.found) { item in
-                        Button {
-                            cup.connect(to: item)
+            Section("Mes tasses") {
+                if cup.savedCups.isEmpty {
+                    Text("Aucune tasse pour l'instant. Touche « Ajouter une tasse » pour commencer.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(cup.savedCups) { saved in
+                    Button {
+                        cup.connect(saved: saved)
+                    } label: {
+                        row(saved)
+                    }
+                    .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            cup.remove(saved.id)
                         } label: {
-                            HStack {
-                                Text(item.name)
-                                Spacer()
-                                Text("\(item.rssi) dBm")
-                                    .foregroundStyle(.secondary)
-                            }
+                            Label("Supprimer", systemImage: "trash")
+                        }
+                        Button {
+                            startRename(saved)
+                        } label: {
+                            Label("Renommer", systemImage: "pencil")
+                        }
+                        .tint(.blue)
+                    }
+                    .contextMenu {
+                        Button {
+                            startRename(saved)
+                        } label: {
+                            Label("Renommer", systemImage: "pencil")
+                        }
+                        Button(role: .destructive) {
+                            cup.remove(saved.id)
+                        } label: {
+                            Label("Supprimer", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+
+            if cup.connecting {
+                Section {
+                    HStack {
+                        ProgressView()
+                        Text("Connexion à \(cup.cupName)…")
+                        Spacer()
+                        Button("Annuler") {
+                            cup.disconnect()
                         }
                     }
                 }
@@ -64,6 +88,125 @@ struct ConnectView: View {
                     Text(cup.statusMessage)
                         .foregroundStyle(.secondary)
                 }
+            }
+
+            Section {
+                Button {
+                    showAdd = true
+                } label: {
+                    Label("Ajouter une tasse", systemImage: "plus")
+                }
+                .disabled(!cup.bluetoothReady)
+            } footer: {
+                Text("Pour te connecter : allume la tasse (appui long sur son bouton) et ferme l'app VSITOO. Glisse une tasse vers la gauche pour la renommer ou la supprimer.")
+            }
+        }
+        .navigationTitle("Mes tasses")
+        .sheet(isPresented: $showAdd) {
+            AddCupView()
+                .environmentObject(cup)
+        }
+        .alert("Renommer la tasse", isPresented: $showRename) {
+            TextField("Nom", text: $newName)
+            Button("Annuler", role: .cancel) { }
+            Button("OK") {
+                if let id = renameTarget {
+                    cup.rename(id, to: newName)
+                }
+            }
+        }
+    }
+
+    private func startRename(_ saved: SavedCup) {
+        renameTarget = saved.id
+        newName = saved.name
+        showRename = true
+    }
+
+    private func row(_ saved: SavedCup) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "cup.and.saucer.fill")
+                .frame(width: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(saved.name)
+                if !saved.deviceName.isEmpty {
+                    Text(saved.deviceName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if cup.connecting && cup.currentID == saved.id {
+                ProgressView()
+            } else {
+                Image(systemName: "chevron.right")
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Ajout d'une tasse (recherche Bluetooth)
+struct AddCupView: View {
+    @EnvironmentObject var cup: CupManager
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button(cup.scanning ? "Recherche en cours…" : "Relancer la recherche") {
+                        cup.startScan()
+                    }
+                    .disabled(cup.scanning || !cup.bluetoothReady)
+                } footer: {
+                    Text("Allume la tasse (appui long sur son bouton), pose-la près de l'iPhone et ferme l'app VSITOO.")
+                }
+
+                if !cup.found.isEmpty {
+                    Section("Tasses trouvées") {
+                        ForEach(cup.found) { item in
+                            Button {
+                                cup.connect(to: item)
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.name)
+                                        if cup.savedCups.contains(where: { $0.id == item.id }) {
+                                            Text("Déjà dans ta liste")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    Text("\(item.rssi) dBm")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !cup.statusMessage.isEmpty {
+                    Section {
+                        Text(cup.statusMessage)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("Ajouter une tasse")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Fermer") {
+                        cup.stopScan()
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                cup.startScan()
             }
         }
     }
@@ -89,7 +232,16 @@ struct MainView: View {
             }
             .padding()
         }
+        .navigationTitle(cup.cupName)
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    cup.disconnect()
+                } label: {
+                    Label("Mes tasses", systemImage: "chevron.left")
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     showSettings = true
@@ -225,6 +377,7 @@ struct SettingsView: View {
     @EnvironmentObject var cup: CupManager
     @Environment(\.dismiss) private var dismiss
     @AppStorage("useFahrenheit") private var useFahrenheit = false
+    @State private var draftName = ""
 
     var body: some View {
         NavigationStack {
@@ -245,19 +398,28 @@ struct SettingsView: View {
                 }
 
                 Section("Tasse") {
-                    LabeledContent("Nom", value: cup.cupName)
+                    TextField("Nom de la tasse", text: $draftName)
+                        .onSubmit {
+                            cup.renameCurrent(draftName)
+                        }
                     LabeledContent("Firmware", value: cup.firmware ?? "—")
                     LabeledContent("Hardware", value: cup.hardware ?? "—")
                 }
 
                 Section {
-                    Button("Se déconnecter et oublier cette tasse", role: .destructive) {
-                        cup.disconnect(forget: true)
+                    Button("Supprimer cette tasse de la liste", role: .destructive) {
+                        cup.forgetCurrent()
                         dismiss()
                     }
                 }
             }
             .navigationTitle("Réglages")
+            .onAppear {
+                draftName = cup.cupName
+            }
+            .onDisappear {
+                cup.renameCurrent(draftName)
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("OK") { dismiss() }

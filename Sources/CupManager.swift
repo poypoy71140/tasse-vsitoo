@@ -1,7 +1,14 @@
 import Foundation
 import CoreBluetooth
 
-/// Gère la connexion Bluetooth avec la tasse VSITOO (testé sur S3 Pro).
+/// Une tasse enregistrée dans l'app (le nom est propre à l'app, la tasse ne le connaît pas).
+struct SavedCup: Identifiable, Codable, Equatable {
+    let id: UUID          // identifiant Bluetooth de la tasse sur cet iPhone
+    var name: String      // nom choisi par l'utilisateur
+    var deviceName: String // nom Bluetooth d'origine, ex. Hi-S3_PRO-…
+}
+
+/// Gère la connexion Bluetooth avec les tasses VSITOO (testé sur S3 Pro).
 ///
 /// Protocole décodé à partir des captures de l'app officielle :
 /// - service A300, caractéristique A301 = commandes (écriture sans réponse),
@@ -19,6 +26,17 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         let peripheral: CBPeripheral
     }
 
+    // MARK: - Tasses enregistrées
+    @Published var savedCups: [SavedCup] = [] {
+        didSet { saveCups() }
+    }
+    /// Tasse en cours de connexion ou connectée.
+    @Published var currentID: UUID? = nil
+
+    var cupName: String {
+        savedCups.first(where: { $0.id == currentID })?.name ?? "Tasse"
+    }
+
     // MARK: - État affiché
     @Published var bluetoothReady = false
     @Published var scanning = false
@@ -27,7 +45,6 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     @Published var found: [Found] = []
     @Published var statusMessage = ""
 
-    @Published var cupName = ""
     @Published var heating = false
     @Published var currentTemp: Int? = nil
     @Published var battery: Int? = nil
@@ -40,17 +57,80 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     private let serviceUUID = CBUUID(string: "A300")
     private let commandUUID = CBUUID(string: "A301")
     private let notifyUUID = CBUUID(string: "A302")
-    private let savedKey = "lastCupIdentifier"
+    private let cupsKey = "savedCups.v1"
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
     private var commandChar: CBCharacteristic?
     private var notifyChar: CBCharacteristic?
     private var pollTimer: Timer?
+    private var pendingDeviceName: String?
 
     override init() {
         super.init()
+        loadCups()
         central = CBCentralManager(delegate: self, queue: nil)
+    }
+
+    // MARK: - Enregistrement des tasses
+    private func loadCups() {
+        if let data = UserDefaults.standard.data(forKey: cupsKey),
+           let decoded = try? JSONDecoder().decode([SavedCup].self, from: data) {
+            savedCups = decoded
+        }
+        // Reprise de la tasse enregistrée par la première version de l'app
+        if savedCups.isEmpty,
+           let old = UserDefaults.standard.string(forKey: "lastCupIdentifier"),
+           let id = UUID(uuidString: old) {
+            savedCups = [SavedCup(id: id, name: "Ma tasse", deviceName: "")]
+        }
+        UserDefaults.standard.removeObject(forKey: "lastCupIdentifier")
+    }
+
+    private func saveCups() {
+        if let data = try? JSONEncoder().encode(savedCups) {
+            UserDefaults.standard.set(data, forKey: cupsKey)
+        }
+    }
+
+    func rename(_ id: UUID, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let index = savedCups.firstIndex(where: { $0.id == id }) else { return }
+        savedCups[index].name = trimmed
+    }
+
+    func renameCurrent(_ newName: String) {
+        if let id = currentID {
+            rename(id, to: newName)
+        }
+    }
+
+    func remove(_ id: UUID) {
+        if currentID == id {
+            disconnect()
+        }
+        savedCups.removeAll { $0.id == id }
+    }
+
+    func forgetCurrent() {
+        if let id = currentID {
+            remove(id)
+        }
+    }
+
+    private func remember(_ p: CBPeripheral) {
+        let device = pendingDeviceName ?? p.name ?? ""
+        if let index = savedCups.firstIndex(where: { $0.id == p.identifier }) {
+            if savedCups[index].deviceName.isEmpty && !device.isEmpty {
+                savedCups[index].deviceName = device
+            }
+        } else {
+            savedCups.append(SavedCup(id: p.identifier,
+                                      name: "Tasse \(savedCups.count + 1)",
+                                      deviceName: device))
+        }
+        currentID = p.identifier
     }
 
     // MARK: - Recherche et connexion
@@ -74,28 +154,44 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         }
     }
 
+    /// Connexion à une tasse déjà enregistrée.
+    func connect(saved: SavedCup) {
+        guard central.state == .poweredOn else { return }
+        stopScan()
+        if peripheral != nil { disconnect() }
+        guard let p = central.retrievePeripherals(withIdentifiers: [saved.id]).first else {
+            statusMessage = "Tasse introuvable. Utilise « Ajouter une tasse » pour la retrouver."
+            return
+        }
+        pendingDeviceName = nil
+        currentID = saved.id
+        open(p)
+    }
+
+    /// Connexion à une tasse trouvée par la recherche (elle sera enregistrée).
     func connect(to item: Found) {
         stopScan()
+        if peripheral != nil { disconnect() }
+        pendingDeviceName = item.name
+        currentID = item.id
         open(item.peripheral)
     }
 
     private func open(_ p: CBPeripheral) {
         peripheral = p
         p.delegate = self
-        cupName = p.name ?? "Tasse"
         connecting = true
         statusMessage = ""
         central.connect(p, options: nil)
     }
 
-    func disconnect(forget: Bool) {
-        if forget {
-            UserDefaults.standard.removeObject(forKey: savedKey)
-        }
+    /// Déconnexion volontaire (la tasse reste enregistrée).
+    func disconnect() {
         pollTimer?.invalidate()
         if let p = peripheral {
             central.cancelPeripheralConnection(p)
         }
+        peripheral = nil
         resetState()
     }
 
@@ -104,12 +200,15 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         pollTimer = nil
         connected = false
         connecting = false
+        currentID = nil
         commandChar = nil
         notifyChar = nil
         heating = false
         currentTemp = nil
         battery = nil
         autoSleepHours = nil
+        firmware = nil
+        hardware = nil
     }
 
     // MARK: - Commandes
@@ -157,15 +256,8 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     // MARK: - CBCentralManagerDelegate
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         bluetoothReady = (central.state == .poweredOn)
-        if central.state == .poweredOn {
-            // Reconnexion automatique à la dernière tasse connue
-            if let saved = UserDefaults.standard.string(forKey: savedKey),
-               let id = UUID(uuidString: saved),
-               let known = central.retrievePeripherals(withIdentifiers: [id]).first,
-               peripheral == nil {
-                open(known)
-            }
-        } else {
+        if central.state != .poweredOn {
+            peripheral = nil
             resetState()
             statusMessage = "Le Bluetooth de l'iPhone est désactivé ou non autorisé."
         }
@@ -192,13 +284,19 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: savedKey)
+        guard self.peripheral?.identifier == peripheral.identifier else {
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
+        remember(peripheral)
         peripheral.discoverServices([serviceUUID])
     }
 
     func centralManager(_ central: CBCentralManager,
                         didFailToConnect peripheral: CBPeripheral,
                         error: Error?) {
+        guard self.peripheral?.identifier == peripheral.identifier else { return }
+        self.peripheral = nil
         resetState()
         statusMessage = "Connexion impossible. Ferme l'app VSITOO et réessaie."
     }
@@ -206,8 +304,13 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     func centralManager(_ central: CBCentralManager,
                         didDisconnectPeripheral peripheral: CBPeripheral,
                         error: Error?) {
+        guard self.peripheral?.identifier == peripheral.identifier else { return }
+        let unexpected = connected
+        self.peripheral = nil
         resetState()
-        statusMessage = "Tasse déconnectée."
+        if unexpected {
+            statusMessage = "Tasse déconnectée."
+        }
     }
 
     // MARK: - CBPeripheralDelegate
