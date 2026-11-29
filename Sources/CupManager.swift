@@ -1,22 +1,83 @@
 import Foundation
 import CoreBluetooth
 
-/// Une tasse enregistrée dans l'app (le nom est propre à l'app, la tasse ne le connaît pas).
-struct SavedCup: Identifiable, Codable, Equatable {
-    let id: UUID          // identifiant Bluetooth de la tasse sur cet iPhone
-    var name: String      // nom choisi par l'utilisateur
-    var deviceName: String // nom Bluetooth d'origine, ex. Hi-S3_PRO-…
+/// Modèles de tasses pris en charge. Chaque modèle a son propre protocole,
+/// décodé à partir de captures Bluetooth de l'app VSITOO d'origine.
+enum CupModel: String, Codable {
+    case s3Pro = "S3 Pro"
+    case s6Plus = "S6 Plus"
+
+    var serviceUUID: CBUUID {
+        switch self {
+        case .s3Pro: return CBUUID(string: "A300")
+        case .s6Plus: return CBUUID(string: "A3000000-0000-0000-0000-000000000000")
+        }
+    }
+    var commandUUID: CBUUID {
+        switch self {
+        case .s3Pro: return CBUUID(string: "A301")
+        case .s6Plus: return CBUUID(string: "A3010000-0000-0000-0000-000000000000")
+        }
+    }
+    var notifyUUID: CBUUID {
+        switch self {
+        case .s3Pro: return CBUUID(string: "A302")
+        case .s6Plus: return CBUUID(string: "A3020000-0000-0000-0000-000000000000")
+        }
+    }
+
+    /// Délai entre deux demandes d'état (l'app d'origine interroge la S3 Pro toutes les 5 s).
+    var pollInterval: TimeInterval {
+        switch self {
+        case .s3Pro: return 5
+        case .s6Plus: return 1
+        }
+    }
+
+    var supportsAutoSleep: Bool { self == .s3Pro }
+    var supportsMusic: Bool { self == .s6Plus }
+    var supportsNightLight: Bool { self == .s6Plus }
+    var detectsEmpty: Bool { self == .s6Plus }
+
+    /// Températures cibles possibles, en °C.
+    /// S3 Pro : 30 à 65 °C par pas de 5.
+    /// S6 Plus : 16 valeurs de 120 à 150 °F par pas de 2 °F, converties en °C
+    /// (48,89 ; 50 ; 51,11 ; … ; 65,56), affichées arrondies : 49 à 66 °C.
+    var targetOptions: [Double] {
+        switch self {
+        case .s3Pro:
+            return stride(from: 30.0, through: 65.0, by: 5.0).map { $0 }
+        case .s6Plus:
+            return (-1...14).map { 50.0 + Double($0) * 10.0 / 9.0 }
+        }
+    }
 }
 
-/// Gère la connexion Bluetooth avec les tasses VSITOO (testé sur S3 Pro).
+/// Une tasse enregistrée dans l'app (le nom est propre à l'app, la tasse ne le connaît pas).
+struct SavedCup: Identifiable, Codable, Equatable {
+    let id: UUID           // identifiant Bluetooth de la tasse sur cet iPhone
+    var name: String       // nom choisi par l'utilisateur
+    var deviceName: String // nom Bluetooth d'origine, ex. Hi-S3_PRO-… ou S6-PLUS-…
+    var model: String? = nil // modèle détecté à la connexion
+}
+
+/// Gère la connexion Bluetooth avec les tasses VSITOO.
 ///
-/// Protocole décodé à partir des captures de l'app officielle :
-/// - service A300, caractéristique A301 = commandes (écriture sans réponse),
-///   caractéristique A302 = notifications
-/// - 03     -> demande l'état ; réponse 03 01 [état] [temp] [batterie] [cible] 00 02 [autosleep h]
-/// - 04     -> demande les infos ; réponse 04 01 [fw x.y.z] [hw x.y.z]
-/// - 02 XX  -> lance / règle la cible à XX °C (30 à 65) ; 02 00 -> arrête ; accusé 02 01
-/// - 08 HH  -> Auto Sleep en heures (2 ou 4) ; accusé 08 01
+/// S3 Pro (service A300, commandes sur A301, notifications sur A302) :
+/// - 03 -> état : 03 01 [état] [temp] [batterie] [cible] 00 02 [autosleep h]
+/// - 04 -> infos : 04 01 [fw x.y.z] [hw x.y.z]
+/// - 02 XX -> lance / règle XX °C ; 02 00 -> arrête ; 08 HH -> Auto Sleep (2 ou 4 h)
+///
+/// S6 Plus (service A3000000-…, commandes sur A3010000-…, notifications sur A3020000-…) :
+/// - 03 -> état sur 21 octets : [2] état (0 arrêt, 1 marche, 5 alerte tasse vide,
+///   9 chauffe coupée par la tasse après l'alerte), [3].[4] température actuelle
+///   (entier, centièmes), [5].[6] cible (idem), [8..10] couleur du Night Light (RGB),
+///   [11] mode musique (0 à 5, 0x16 = aucun), [12] batterie, [20] Night Light allumé
+/// - 02 -> infos ; 06 01 -> lance ; 06 00 -> arrête ; 04 XX YY -> règle la cible
+/// - 09 mm -> mode musique ; 09 16 -> coupe la musique
+/// - 07 R G B 01 -> Night Light allumé avec cette couleur (luminosité 5 à 50 :
+///   canal maximal = luminosité × 5,1) ; 07 R G B 00 -> Night Light éteint
+/// - AI-Heat : commande pas encore identifiée
 final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     struct Found: Identifiable {
@@ -45,18 +106,45 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     @Published var found: [Found] = []
     @Published var statusMessage = ""
 
+    @Published var model: CupModel? = nil
     @Published var heating = false
-    @Published var currentTemp: Int? = nil
+    @Published var emptyAlert = false
+    @Published var currentTemp: Double? = nil
     @Published var battery: Int? = nil
-    @Published var targetTemp: Int = 45
+    @Published var targetTemp: Double = 45
     @Published var autoSleepHours: Int? = nil
+    /// -1 = aucune musique, 0 à 5 = modes 1 à 6 (S6 Plus)
+    @Published var musicMode: Int? = nil
+    @Published var nightLightOn = false
+    @Published var nightHue: Double = 40       // 0 à 359 degrés
+    @Published var nightBrightness: Int = 35   // 5 à 50
     @Published var firmware: String? = nil
     @Published var hardware: String? = nil
 
+    var targetOptions: [Double] {
+        (model ?? .s3Pro).targetOptions
+    }
+
+    func nearestIndex(to value: Double) -> Int {
+        let options = targetOptions
+        var best = 0
+        var bestGap = Double.greatestFiniteMagnitude
+        for (index, option) in options.enumerated() {
+            let gap = abs(option - value)
+            if gap < bestGap {
+                bestGap = gap
+                best = index
+            }
+        }
+        return best
+    }
+
+    /// Arrêt automatique de sécurité quand la S6 Plus signale « tasse vide ».
+    var autoStopWhenEmpty: Bool {
+        UserDefaults.standard.object(forKey: "autoStopEmpty") as? Bool ?? true
+    }
+
     // MARK: - Bluetooth
-    private let serviceUUID = CBUUID(string: "A300")
-    private let commandUUID = CBUUID(string: "A301")
-    private let notifyUUID = CBUUID(string: "A302")
     private let cupsKey = "savedCups.v1"
 
     private var central: CBCentralManager!
@@ -65,6 +153,10 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     private var notifyChar: CBCharacteristic?
     private var pollTimer: Timer?
     private var pendingDeviceName: String?
+    private var emptySince: Date?
+    private var autoStopSent = false
+    private var nightSynced = false
+    private var lastNightSend = Date.distantPast
 
     override init() {
         super.init()
@@ -131,6 +223,12 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
                                       deviceName: device))
         }
         currentID = p.identifier
+    }
+
+    private func rememberModel(_ model: CupModel) {
+        if let index = savedCups.firstIndex(where: { $0.id == currentID }) {
+            savedCups[index].model = model.rawValue
+        }
     }
 
     // MARK: - Recherche et connexion
@@ -203,52 +301,181 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         currentID = nil
         commandChar = nil
         notifyChar = nil
+        model = nil
         heating = false
+        emptyAlert = false
         currentTemp = nil
         battery = nil
         autoSleepHours = nil
+        musicMode = nil
+        nightLightOn = false
+        nightSynced = false
         firmware = nil
         hardware = nil
+        emptySince = nil
+        autoStopSent = false
     }
 
     // MARK: - Commandes
-    func start(_ temperature: Int) {
-        let t = min(65, max(30, temperature))
-        targetTemp = t
-        send([0x02, UInt8(t)], thenRefresh: true)
+    /// Lance la chauffe à la température demandée (arrondie à la valeur permise la plus proche).
+    func start(_ temperature: Double) {
+        guard let model = model else { return }
+        let option = targetOptions[nearestIndex(to: temperature)]
+        targetTemp = option
+        switch model {
+        case .s3Pro:
+            sendSequence([[0x02, UInt8(Int(option.rounded()))]])
+        case .s6Plus:
+            var commands = [encodeS6Target(option), [0x06, 0x01]]
+            if nightLightOn {
+                // L'app d'origine éteint le Night Light quand la chauffe démarre.
+                commands.append(nightCommand(on: false))
+                nightLightOn = false
+            }
+            sendSequence(commands)
+        }
     }
 
-    func setTarget(_ temperature: Int) {
-        start(temperature)
+    /// Change la cible pendant que la tasse chauffe.
+    func setTarget(_ temperature: Double) {
+        guard let model = model else { return }
+        let option = targetOptions[nearestIndex(to: temperature)]
+        targetTemp = option
+        switch model {
+        case .s3Pro:
+            sendSequence([[0x02, UInt8(Int(option.rounded()))]])
+        case .s6Plus:
+            sendSequence([encodeS6Target(option)])
+        }
     }
 
     func stop() {
-        send([0x02, 0x00], thenRefresh: true)
+        guard let model = model else { return }
+        switch model {
+        case .s3Pro: sendSequence([[0x02, 0x00]])
+        case .s6Plus: sendSequence([[0x06, 0x00]])
+        }
     }
 
     func setAutoSleep(_ hours: Int) {
-        guard hours == 2 || hours == 4 else { return }
+        guard model == .s3Pro, hours == 2 || hours == 4 else { return }
         autoSleepHours = hours
-        send([0x08, UInt8(hours)], thenRefresh: true)
+        sendSequence([[0x08, UInt8(hours)]])
+    }
+
+    /// -1 = couper la musique, 0 à 5 = modes 1 à 6.
+    func setMusic(_ mode: Int) {
+        guard model == .s6Plus else { return }
+        musicMode = mode
+        sendSequence([[0x09, mode < 0 ? 0x16 : UInt8(min(mode, 5))]])
+    }
+
+    func setNightLight(_ on: Bool) {
+        guard model == .s6Plus else { return }
+        nightLightOn = on
+        var commands = [nightCommand(on: on)]
+        if on {
+            // L'app d'origine coupe aussi la musique quand le Night Light s'allume.
+            commands.append([0x09, 0x16])
+            musicMode = -1
+        }
+        sendSequence(commands)
+    }
+
+    /// Couleur (teinte 0 à 359) et luminosité (5 à 50) du Night Light.
+    func setNightColor(hue: Double, brightness: Int, final: Bool) {
+        guard model == .s6Plus else { return }
+        nightHue = min(359, max(0, hue))
+        nightBrightness = min(50, max(5, brightness))
+        guard nightLightOn else { return }
+        let now = Date()
+        if final || now.timeIntervalSince(lastNightSend) >= 0.2 {
+            lastNightSend = now
+            send(nightCommand(on: true))
+        }
+    }
+
+    private func nightCommand(on: Bool) -> [UInt8] {
+        return [0x07] + nightRGB() + [on ? 0x01 : 0x00]
+    }
+
+    /// Couleur pleine saturation dont le canal maximal vaut luminosité × 5,1
+    /// (luminosité 35 -> 179, luminosité 50 -> 255, luminosité 5 -> 26).
+    private func nightRGB() -> [UInt8] {
+        let value = Double(nightBrightness) / 50.0
+        let h = min(359.999, max(0, nightHue))
+        let x = value * (1 - abs((h / 60).truncatingRemainder(dividingBy: 2) - 1))
+        var r = 0.0, g = 0.0, b = 0.0
+        switch h {
+        case 0..<60: r = value; g = x
+        case 60..<120: r = x; g = value
+        case 120..<180: g = value; b = x
+        case 180..<240: g = x; b = value
+        case 240..<300: r = x; b = value
+        default: r = value; b = x
+        }
+        func byte(_ component: Double) -> UInt8 {
+            return UInt8(min(255, max(0, Int((component * 255).rounded()))))
+        }
+        return [byte(r), byte(g), byte(b)]
+    }
+
+    private func hue(r: Double, g: Double, b: Double) -> Double {
+        let maxC = max(r, g, b)
+        let minC = min(r, g, b)
+        let d = maxC - minC
+        guard d > 0 else { return 0 }
+        var h: Double
+        if maxC == r {
+            h = 60 * ((g - b) / d).truncatingRemainder(dividingBy: 6)
+        } else if maxC == g {
+            h = 60 * (((b - r) / d) + 2)
+        } else {
+            h = 60 * (((r - g) / d) + 4)
+        }
+        if h < 0 { h += 360 }
+        return min(359, h)
+    }
+
+    /// Température S6 Plus : partie entière puis centièmes (ex. 55,56 -> 0x37 0x38).
+    private func encodeS6Target(_ value: Double) -> [UInt8] {
+        var whole = Int((value + 0.0001).rounded(.down))
+        var hundredths = Int(((value - Double(whole)) * 100).rounded())
+        if hundredths >= 100 {
+            whole += 1
+            hundredths = 0
+        }
+        if hundredths < 0 { hundredths = 0 }
+        return [0x04, UInt8(whole), UInt8(hundredths)]
     }
 
     private func requestState() {
-        send([0x03], thenRefresh: false)
+        send([0x03])
     }
 
-    private func send(_ bytes: [UInt8], thenRefresh: Bool) {
+    private func send(_ bytes: [UInt8]) {
         guard let p = peripheral, let c = commandChar else { return }
         p.writeValue(Data(bytes), for: c, type: .withoutResponse)
-        if thenRefresh {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                self?.requestState()
+    }
+
+    /// Envoie des commandes espacées de 0,15 s, puis redemande l'état.
+    private func sendSequence(_ commands: [[UInt8]]) {
+        var delay = 0.0
+        for command in commands {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.send(command)
             }
+            delay += 0.15
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.15) { [weak self] in
+            self?.requestState()
         }
     }
 
     private func startPolling() {
         pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        let interval = model?.pollInterval ?? 5
+        pollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             self?.requestState()
         }
     }
@@ -289,7 +516,7 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             return
         }
         remember(peripheral)
-        peripheral.discoverServices([serviceUUID])
+        peripheral.discoverServices([CupModel.s3Pro.serviceUUID, CupModel.s6Plus.serviceUUID])
     }
 
     func centralManager(_ central: CBCentralManager,
@@ -316,20 +543,28 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     // MARK: - CBPeripheralDelegate
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard let services = peripheral.services else { return }
-        for service in services where service.uuid == serviceUUID {
-            peripheral.discoverCharacteristics([commandUUID, notifyUUID], for: service)
+        for candidate in [CupModel.s3Pro, CupModel.s6Plus] {
+            if let service = services.first(where: { $0.uuid == candidate.serviceUUID }) {
+                model = candidate
+                peripheral.discoverCharacteristics([candidate.commandUUID, candidate.notifyUUID],
+                                                   for: service)
+                return
+            }
         }
+        statusMessage = "Cette tasse n'est pas prise en charge (services Bluetooth inconnus)."
+        disconnect()
     }
 
     func peripheral(_ peripheral: CBPeripheral,
                     didDiscoverCharacteristicsFor service: CBService,
                     error: Error?) {
-        guard let chars = service.characteristics else { return }
+        guard let model = model, let chars = service.characteristics else { return }
         for c in chars {
-            if c.uuid == commandUUID { commandChar = c }
-            if c.uuid == notifyUUID { notifyChar = c }
+            if c.uuid == model.commandUUID { commandChar = c }
+            if c.uuid == model.notifyUUID { notifyChar = c }
         }
         if let n = notifyChar, commandChar != nil {
+            rememberModel(model)
             peripheral.setNotifyValue(true, for: n)
         }
     }
@@ -337,37 +572,95 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateNotificationStateFor characteristic: CBCharacteristic,
                     error: Error?) {
-        guard error == nil, characteristic.uuid == notifyUUID, characteristic.isNotifying else { return }
+        guard error == nil, let model = model,
+              characteristic.uuid == model.notifyUUID, characteristic.isNotifying else { return }
         connecting = false
         connected = true
         statusMessage = ""
-        send([0x03], thenRefresh: false)
-        send([0x04], thenRefresh: false)
+        send([0x03])
+        switch model {
+        case .s3Pro: send([0x04]) // infos de la tasse
+        case .s6Plus: send([0x02]) // infos de la tasse
+        }
         startPolling()
     }
 
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
-        guard characteristic.uuid == notifyUUID, let data = characteristic.value else { return }
-        parse([UInt8](data))
+        guard let model = model,
+              characteristic.uuid == model.notifyUUID,
+              let data = characteristic.value else { return }
+        switch model {
+        case .s3Pro: parseS3([UInt8](data))
+        case .s6Plus: parseS6([UInt8](data))
+        }
     }
 
     // MARK: - Décodage des trames
-    private func parse(_ b: [UInt8]) {
+    private func parseS3(_ b: [UInt8]) {
         guard let first = b.first else { return }
         switch first {
         case 0x03 where b.count >= 9:
             heating = (b[2] == 2)
-            currentTemp = Int(b[3])
+            currentTemp = Double(b[3])
             battery = Int(b[4])
-            if b[5] > 0 { targetTemp = Int(b[5]) }
+            if b[5] > 0 { targetTemp = Double(b[5]) }
             autoSleepHours = Int(b[8])
         case 0x04 where b.count >= 8:
             firmware = "\(b[2]).\(b[3]).\(b[4])"
             hardware = "\(b[5]).\(b[6]).\(b[7])"
         default:
-            break // accusés de réception (02 01, 07 01, 08 01) : rien à faire
+            break // accusés de réception (02 01, 08 01) : rien à faire
+        }
+    }
+
+    private func parseS6(_ b: [UInt8]) {
+        guard let first = b.first else { return }
+        switch first {
+        case 0x03 where b.count >= 21:
+            let state = b[2]
+            heating = (state == 1 || state == 5 || state == 9)
+            currentTemp = Double(b[3]) + Double(b[4]) / 100.0
+            targetTemp = Double(b[5]) + Double(b[6]) / 100.0
+            musicMode = (b[11] <= 5) ? Int(b[11]) : -1
+            battery = Int(b[12])
+            nightLightOn = (b[20] == 1)
+            if !nightSynced {
+                // Une seule fois par connexion : reprend la couleur enregistrée dans la tasse.
+                nightSynced = true
+                let maxC = Double(max(b[8], b[9], b[10]))
+                if maxC > 0 {
+                    nightBrightness = min(50, max(5, Int((maxC / 255.0 * 50.0).rounded())))
+                    nightHue = hue(r: Double(b[8]), g: Double(b[9]), b: Double(b[10]))
+                }
+            }
+            handleEmpty(state == 5 || state == 9)
+        case 0x02 where b.count >= 8:
+            firmware = "\(b[2]).\(b[3]).\(b[4])"
+            hardware = "\(b[5]).\(b[6]).\(b[7])"
+        default:
+            break // accusés de réception (06 01, 04 01, 09 01, 07 01) : rien à faire
+        }
+    }
+
+    /// Alerte « tasse vide » et arrêt automatique de sécurité (S6 Plus, états 5 et 9).
+    private func handleEmpty(_ empty: Bool) {
+        emptyAlert = empty
+        guard empty else {
+            emptySince = nil
+            autoStopSent = false
+            return
+        }
+        guard autoStopWhenEmpty else { return }
+        if emptySince == nil {
+            emptySince = Date()
+        } else if !autoStopSent,
+                  let since = emptySince,
+                  Date().timeIntervalSince(since) >= 3 {
+            autoStopSent = true
+            statusMessage = "Tasse vide : la chauffe a été arrêtée automatiquement."
+            stop()
         }
     }
 }

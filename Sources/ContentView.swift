@@ -129,8 +129,12 @@ struct HomeView: View {
                 .frame(width: 28)
             VStack(alignment: .leading, spacing: 2) {
                 Text(saved.name)
-                if !saved.deviceName.isEmpty {
-                    Text(saved.deviceName)
+                let details = [saved.model, saved.deviceName]
+                    .compactMap { $0 }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " · ")
+                if !details.isEmpty {
+                    Text(details)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -218,14 +222,36 @@ struct MainView: View {
     @EnvironmentObject var presets: PresetStore
     @AppStorage("useFahrenheit") private var useFahrenheit = false
 
-    @State private var wanted: Double = 45
+    @State private var wantedIndex: Double = 0
     @State private var dragging = false
     @State private var showSettings = false
     @State private var showPresetEditor = false
 
+    private var options: [Double] {
+        cup.targetOptions
+    }
+
+    private var wantedValue: Double {
+        let index = min(max(Int(wantedIndex.rounded()), 0), options.count - 1)
+        return options[index]
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
+                if cup.emptyAlert {
+                    Label("Tasse vide ! Verse ta boisson.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .padding()
+                        .frame(maxWidth: .infinity)
+                        .background(.red, in: RoundedRectangle(cornerRadius: 16))
+                }
+                if !cup.statusMessage.isEmpty {
+                    Text(cup.statusMessage)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
                 headerCard
                 targetCard
                 presetCards
@@ -259,23 +285,30 @@ struct MainView: View {
                 .environmentObject(presets)
         }
         .onAppear {
-            wanted = Double(cup.targetTemp)
+            syncSlider()
         }
-        .onChange(of: cup.targetTemp) { _, newValue in
+        .onChange(of: cup.targetTemp) { _, _ in
             if !dragging {
-                wanted = Double(newValue)
+                syncSlider()
             }
+        }
+        .onChange(of: cup.model) { _, _ in
+            syncSlider()
         }
     }
 
+    private func syncSlider() {
+        wantedIndex = Double(cup.nearestIndex(to: cup.targetTemp))
+    }
+
     // MARK: Affichage de la température (°C ou °F, réglage propre à l'app)
-    private func format(_ celsius: Int?) -> String {
+    private func format(_ celsius: Double?) -> String {
         guard let celsius else { return "—" }
         if useFahrenheit {
-            let f = Int((Double(celsius) * 9.0 / 5.0 + 32.0).rounded())
+            let f = Int((celsius * 9.0 / 5.0 + 32.0).rounded())
             return "\(f) °F"
         }
-        return "\(celsius) °C"
+        return "\(Int(celsius.rounded())) °C"
     }
 
     private var batterySymbol: String {
@@ -303,7 +336,7 @@ struct MainView: View {
                 if cup.heating {
                     cup.stop()
                 } else {
-                    cup.start(Int(wanted))
+                    cup.start(wantedValue)
                 }
             } label: {
                 Label(cup.heating ? "Arrêter" : "Lancer",
@@ -323,13 +356,16 @@ struct MainView: View {
             HStack {
                 Text("Température cible")
                 Spacer()
-                Text(format(Int(wanted)))
+                Text(format(wantedValue))
                     .foregroundStyle(.secondary)
             }
-            Slider(value: $wanted, in: 30...65, step: 5, onEditingChanged: { editing in
+            Slider(value: $wantedIndex,
+                   in: 0...Double(max(options.count - 1, 1)),
+                   step: 1,
+                   onEditingChanged: { editing in
                 dragging = editing
                 if !editing && cup.heating {
-                    cup.setTarget(Int(wanted))
+                    cup.setTarget(wantedValue)
                 }
             })
         }
@@ -349,15 +385,15 @@ struct MainView: View {
             }
             ForEach(presets.items) { preset in
                 Button {
-                    wanted = Double(preset.temp)
-                    cup.start(preset.temp)
+                    wantedIndex = Double(cup.nearestIndex(to: Double(preset.temp)))
+                    cup.start(Double(preset.temp))
                 } label: {
                     HStack {
                         Image(systemName: preset.symbol)
                             .frame(width: 28)
                         VStack(alignment: .leading) {
                             Text(preset.name)
-                            Text(format(preset.temp))
+                            Text(format(Double(preset.temp)))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -377,20 +413,87 @@ struct SettingsView: View {
     @EnvironmentObject var cup: CupManager
     @Environment(\.dismiss) private var dismiss
     @AppStorage("useFahrenheit") private var useFahrenheit = false
+    @AppStorage("autoStopEmpty") private var autoStopEmpty = true
     @State private var draftName = ""
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Extinction automatique") {
-                    Picker("Auto Sleep", selection: Binding(
-                        get: { cup.autoSleepHours ?? 4 },
-                        set: { cup.setAutoSleep($0) }
-                    )) {
-                        Text("2 heures").tag(2)
-                        Text("4 heures").tag(4)
+                if cup.model?.supportsAutoSleep == true {
+                    Section("Extinction automatique") {
+                        Picker("Auto Sleep", selection: Binding(
+                            get: { cup.autoSleepHours ?? 4 },
+                            set: { cup.setAutoSleep($0) }
+                        )) {
+                            Text("2 heures").tag(2)
+                            Text("4 heures").tag(4)
+                        }
+                        .pickerStyle(.segmented)
                     }
-                    .pickerStyle(.segmented)
+                }
+
+                if cup.model?.supportsMusic == true {
+                    Section("Music Mode") {
+                        Picker("Mode", selection: Binding(
+                            get: { cup.musicMode ?? -1 },
+                            set: { cup.setMusic($0) }
+                        )) {
+                            Text("Désactivé").tag(-1)
+                            ForEach(0..<6, id: \.self) { index in
+                                Text("Mode \(index + 1)").tag(index)
+                            }
+                        }
+                    }
+                }
+
+                if cup.model?.supportsNightLight == true {
+                    Section("Night Light") {
+                        Toggle("Allumer", isOn: Binding(
+                            get: { cup.nightLightOn },
+                            set: { cup.setNightLight($0) }
+                        ))
+                        HStack {
+                            Text("Couleur")
+                            Spacer()
+                            Circle()
+                                .fill(Color(hue: cup.nightHue / 360.0, saturation: 1, brightness: 1))
+                                .frame(width: 24, height: 24)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { cup.nightHue },
+                                set: { cup.setNightColor(hue: $0, brightness: cup.nightBrightness, final: false) }
+                            ),
+                            in: 0...359,
+                            onEditingChanged: { editing in
+                                if !editing {
+                                    cup.setNightColor(hue: cup.nightHue, brightness: cup.nightBrightness, final: true)
+                                }
+                            }
+                        )
+                        Text("Luminosité : \(cup.nightBrightness)")
+                        Slider(
+                            value: Binding(
+                                get: { Double(cup.nightBrightness) },
+                                set: { cup.setNightColor(hue: cup.nightHue, brightness: Int($0.rounded()), final: false) }
+                            ),
+                            in: 5...50,
+                            step: 1,
+                            onEditingChanged: { editing in
+                                if !editing {
+                                    cup.setNightColor(hue: cup.nightHue, brightness: cup.nightBrightness, final: true)
+                                }
+                            }
+                        )
+                    }
+                }
+
+                if cup.model?.detectsEmpty == true {
+                    Section {
+                        Toggle("Arrêt automatique si la tasse est vide", isOn: $autoStopEmpty)
+                    } footer: {
+                        Text("Quand la tasse signale qu'elle est vide, l'app arrête la chauffe au bout de 3 secondes.")
+                    }
                 }
 
                 Section("Affichage") {
@@ -402,6 +505,7 @@ struct SettingsView: View {
                         .onSubmit {
                             cup.renameCurrent(draftName)
                         }
+                    LabeledContent("Modèle", value: cup.model?.rawValue ?? "—")
                     LabeledContent("Firmware", value: cup.firmware ?? "—")
                     LabeledContent("Hardware", value: cup.hardware ?? "—")
                 }
@@ -441,7 +545,7 @@ struct PresetEditor: View {
                     Section("Préréglage \(preset.id)") {
                         TextField("Nom", text: $preset.name)
                         Stepper("Température : \(preset.temp) °C",
-                                value: $preset.temp, in: 30...65, step: 5)
+                                value: $preset.temp, in: 30...66, step: 1)
                     }
                 }
             }
