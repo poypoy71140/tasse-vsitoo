@@ -93,7 +93,8 @@ struct MugView: View {
 }
 
 /// Icône de batterie selon le niveau.
-func batterySymbolName(_ level: Int?) -> String {
+func batterySymbolName(_ level: Int?, charging: Bool = false) -> String {
+    if charging { return "battery.100.bolt" }
     guard let level = level else { return "battery.0" }
     if level >= 75 { return "battery.100" }
     if level >= 50 { return "battery.75" }

@@ -166,8 +166,9 @@ struct HomeView: View {
                 }
                 if let level = saved.battery {
                     HStack(spacing: 4) {
-                        Image(systemName: batterySymbolName(level))
-                        Text("\(level) %")
+                        Image(systemName: batterySymbolName(level, charging: saved.charging == true))
+                            .foregroundStyle(saved.charging == true ? Color.green : Color.secondary)
+                        Text("\(level) %" + (saved.charging == true ? " · en charge" : ""))
                         if let date = saved.batteryDate {
                             Text("· " + date.formatted(.relative(presentation: .named)))
                         }
@@ -355,7 +356,7 @@ struct MainView: View {
     }
 
     private var batterySymbol: String {
-        batterySymbolName(cup.battery)
+        batterySymbolName(cup.battery, charging: cup.charging)
     }
 
     // MARK: Cartes
@@ -365,11 +366,12 @@ struct MainView: View {
                 .frame(height: 80)
             Text(format(cup.currentTemp))
                 .font(.system(size: 64, weight: .semibold, design: .rounded))
-            Text(cup.heating ? "Chauffe vers \(format(cup.targetTemp))" : "Éteinte")
+            Text(cup.heating ? "Chauffe vers \(format(cup.targetTemp))" : (cup.charging ? "Sur le chargeur" : "Éteinte"))
                 .foregroundStyle(.secondary)
             HStack(spacing: 6) {
                 Image(systemName: batterySymbol)
-                Text(cup.battery.map { "\($0) %" } ?? "—")
+                    .foregroundStyle(cup.charging ? Color.green : Color.secondary)
+                Text((cup.battery.map { "\($0) %" } ?? "—") + (cup.charging ? " · en charge" : ""))
             }
             .foregroundStyle(.secondary)
 
@@ -533,7 +535,7 @@ struct SettingsView: View {
                     Section {
                         Toggle("Arrêt automatique si la tasse est vide", isOn: $autoStopEmpty)
                     } footer: {
-                        Text("S6 Plus : l'app arrête la chauffe 3 secondes après l'alerte « tasse vide » de la tasse. S3 Pro : la tasse n'a pas d'alerte, l'app arrête la chauffe si la température monte de 5 °C en 12 secondes, ce qui n'arrive qu'à vide. Cette protection ne marche que quand l'app est ouverte et connectée.")
+                        Text("S6 Plus : l'app arrête la chauffe 3 secondes après l'alerte « tasse vide » de la tasse. S3 Pro : la tasse n'a pas d'alerte, l'app arrête la chauffe si la température monte de 3 °C en 15 secondes, ce qui arrive à vide (environ 35 secondes après le début) mais pas avec de l'eau. Si tu verses de l'eau très chaude pendant que la tasse chauffe, l'app peut l'arrêter par erreur : verse avant de lancer. Cette protection ne marche que quand l'app est ouverte et connectée.")
                     }
                 }
 

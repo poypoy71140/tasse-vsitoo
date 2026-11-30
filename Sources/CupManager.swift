@@ -64,6 +64,7 @@ struct SavedCup: Identifiable, Codable, Equatable {
     var color: String? = nil // couleur choisie (CupColor), sinon déduite du nom
     var battery: Int? = nil  // dernier niveau de batterie connu, en %
     var batteryDate: Date? = nil // moment de ce relevé
+    var charging: Bool? = nil // la tasse était sur son chargeur lors de ce relevé
 
     var cupColor: CupColor {
         CupColor(rawValue: color ?? "") ?? CupColor.guess(from: deviceName)
@@ -131,6 +132,8 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     @Published var emptyAlert = false
     @Published var currentTemp: Double? = nil
     @Published var battery: Int? = nil
+    /// true quand la tasse est posée sur son chargeur (S3 Pro : octet d'état = 1)
+    @Published var charging = false
     @Published var targetTemp: Double = 45
     @Published var autoSleepHours: Int? = nil
     /// -1 = aucune musique, 0 à 5 = modes 1 à 6 (S6 Plus)
@@ -333,6 +336,7 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         emptyAlert = false
         currentTemp = nil
         battery = nil
+        charging = false
         autoSleepHours = nil
         musicMode = nil
         nightLightOn = false
@@ -639,6 +643,7 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         switch first {
         case 0x03 where b.count >= 9:
             heating = (b[2] == 2)
+            charging = (b[2] == 1)
             currentTemp = Double(b[3])
             battery = Int(b[4])
             if b[5] > 0 { targetTemp = Double(b[5]) }
@@ -684,8 +689,9 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     }
 
     /// S3 Pro : pas d'alerte « tasse vide » dans la tasse, donc estimation par la température.
-    /// Avec de l'eau la température monte d'environ 2 °C par minute ; à vide elle grimpe
-    /// de plus de 0,5 °C par seconde. Une hausse de 5 °C en 12 s déclenche l'arrêt.
+    /// Mesures : avec 250 ml d'eau froide la température n'a pas bougé en 60 s ; à vide elle monte
+    /// de 1 °C toutes les 4 à 5 s après une quinzaine de secondes. Une hausse de 3 °C en 15 s
+    /// déclenche l'arrêt (environ 35 s après le début d'une chauffe à vide).
     private func checkS3DryHeating() {
         guard heating, let temp = currentTemp else {
             s3History.removeAll()
@@ -693,10 +699,10 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         }
         let now = Date()
         s3History.append((date: now, temp: temp))
-        s3History.removeAll { now.timeIntervalSince($0.date) > 12 }
+        s3History.removeAll { now.timeIntervalSince($0.date) > 15 }
         guard autoStopWhenEmpty,
               let lowest = s3History.map({ $0.temp }).min() else { return }
-        if temp - lowest >= 5 {
+        if temp - lowest >= 3 {
             s3History.removeAll()
             emptyAlert = true
             statusMessage = "Montée de température anormale : la tasse est probablement vide. Chauffe arrêtée automatiquement."
@@ -713,6 +719,9 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         if old.battery != level || Date().timeIntervalSince(old.batteryDate ?? .distantPast) > 60 {
             savedCups[index].battery = level
             savedCups[index].batteryDate = Date()
+        }
+        if old.charging != charging {
+            savedCups[index].charging = charging
         }
         // Pendant l'actualisation : un relevé suffit, on passe à la tasse suivante.
         if refreshing && !refreshStepDone {
