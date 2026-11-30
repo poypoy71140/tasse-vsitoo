@@ -489,6 +489,28 @@ struct SettingsView: View {
                     }
                 }
 
+                if cup.model == .s6Plus {
+                    Section {
+                        Toggle("AI-Heat", isOn: Binding(
+                            get: { cup.aiHeatOn },
+                            set: { cup.setAIHeat($0) }
+                        ))
+                        if let seconds = cup.aiHeatSeconds {
+                            let days = seconds / 86400
+                            let hours = (seconds % 86400) / 3600
+                            let minutes = (seconds % 3600) / 60
+                            Text("Crédit restant dans la tasse : \(days) j \(hours) h \(minutes) min")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    } header: {
+                        Text("AI-Heat")
+                    } footer: {
+                        Text("La tasse chauffe toute seule dès que tu verses une boisson. Son temps d'utilisation est limité par un crédit enregistré dans la tasse (essai offert par VSITOO). Cette app le lit mais ne le renouvelle pas : quand il est épuisé, il faut passer par VSITOO.")
+                    }
+                    .onAppear { cup.readAIHeatCredit() }
+                }
+
                 if cup.model?.supportsNightLight == true {
                     Section("Night Light") {
                         Toggle("Allumer", isOn: Binding(

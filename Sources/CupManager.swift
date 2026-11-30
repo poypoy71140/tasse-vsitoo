@@ -132,13 +132,17 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     @Published var emptyAlert = false
     @Published var currentTemp: Double? = nil
     @Published var battery: Int? = nil
-    /// true quand la tasse est posée sur son chargeur (S3 Pro : octet d'état = 1)
+    /// true quand la tasse est posée sur son chargeur (S3 Pro : octet d état = 1 ; S6 Plus : bit 0x10)
     @Published var charging = false
     @Published var targetTemp: Double = 45
     @Published var autoSleepHours: Int? = nil
     /// -1 = aucune musique, 0 à 5 = modes 1 à 6 (S6 Plus)
     @Published var musicMode: Int? = nil
     @Published var nightLightOn = false
+    /// AI-Heat (S6 Plus) : la tasse chauffe toute seule dès qu'il y a un liquide. Non lisible dans l'état, donc mémorisé ici.
+    @Published var aiHeatOn = false
+    /// Crédit AI-Heat restant dans la tasse, en secondes (réponse à la commande 20)
+    @Published var aiHeatSeconds: Int? = nil
     @Published var nightHue: Double = 40       // 0 à 359 degrés
     @Published var nightBrightness: Int = 35   // 5 à 50
     @Published var firmware: String? = nil
@@ -340,6 +344,8 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         autoSleepHours = nil
         musicMode = nil
         nightLightOn = false
+        aiHeatOn = false
+        aiHeatSeconds = nil
         nightSynced = false
         s3History.removeAll()
         firmware = nil
@@ -387,8 +393,30 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         guard let model = model else { return }
         switch model {
         case .s3Pro: sendSequence([[0x02, 0x00]])
-        case .s6Plus: sendSequence([[0x06, 0x00]])
+        case .s6Plus:
+            // L'app d'origine coupe toujours l'AI-Heat (17 00) avant l'arrêt : sans cela la tasse
+            // reste en mode automatique et repart seule quand il y a un liquide.
+            aiHeatOn = false
+            sendSequence([[0x17, 0x00], [0x06, 0x00]])
         }
+    }
+
+    /// Active ou coupe l'AI-Heat (S6 Plus). Ne modifie pas le crédit de la tasse.
+    func setAIHeat(_ on: Bool) {
+        guard model == .s6Plus else { return }
+        aiHeatOn = on
+        emptyAlert = false
+        if on {
+            sendSequence([[0x17, 0x01], [0x06, 0x01], [0x20]])
+        } else {
+            sendSequence([[0x17, 0x00], [0x06, 0x00], [0x20]])
+        }
+    }
+
+    /// Relit le crédit AI-Heat restant (S6 Plus).
+    func readAIHeatCredit() {
+        guard model == .s6Plus else { return }
+        send([0x20])
     }
 
     func setAutoSleep(_ hours: Int) {
@@ -662,7 +690,9 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         guard let first = b.first else { return }
         switch first {
         case 0x03 where b.count >= 21:
-            let state = b[2]
+            // Octet 2 : quatre bits de poids faible = état (0, 1, 5, 9), bit 0x10 = sur le chargeur.
+            let state = b[2] & 0x0F
+            charging = (b[2] & 0x10) != 0
             heating = (state == 1 || state == 5 || state == 9)
             currentTemp = Double(b[3]) + Double(b[4]) / 100.0
             targetTemp = Double(b[5]) + Double(b[6]) / 100.0
@@ -683,8 +713,11 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         case 0x02 where b.count >= 8:
             firmware = "\(b[2]).\(b[3]).\(b[4])"
             hardware = "\(b[5]).\(b[6]).\(b[7])"
+        case 0x20 where b.count >= 8:
+            // 20 01 00 00 00 HH MM SS : crédit AI-Heat restant en secondes (3 derniers octets)
+            aiHeatSeconds = Int(b[5]) << 16 | Int(b[6]) << 8 | Int(b[7])
         default:
-            break // accusés de réception (06 01, 04 01, 09 01, 07 01) : rien à faire
+            break // accusés de réception (06 01, 04 01, 09 01, 07 01, 17 01) : rien à faire
         }
     }
 
@@ -790,7 +823,8 @@ final class CupManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             autoStopSent = false
             return
         }
-        guard autoStopWhenEmpty else { return }
+        // En AI-Heat, l'alerte veut seulement dire « verse ta boisson » : la tasse repart seule.
+        guard autoStopWhenEmpty, !aiHeatOn else { return }
         if emptySince == nil {
             emptySince = Date()
         } else if !autoStopSent,
